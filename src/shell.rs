@@ -273,10 +273,21 @@ impl ExecCtx {
     }
 }
 
-/// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
+/// Normalizes `/mnt/f/...`, `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
+    if bytes.len() >= 6 && bytes.starts_with(b"/mnt/") && bytes[5].is_ascii_alphabetic() {
+        if bytes.len() == 6 {
+            let drive = (bytes[5] as char).to_ascii_uppercase();
+            return PathBuf::from(format!("{drive}:\\"));
+        }
+        if bytes[6] == b'/' || bytes[6] == b'\\' {
+            let drive = (bytes[5] as char).to_ascii_uppercase();
+            let rest = trimmed[7..].replace('/', "\\");
+            return PathBuf::from(format!("{drive}:\\{rest}"));
+        }
+    }
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
             let drive = (bytes[1] as char).to_ascii_uppercase();
@@ -464,7 +475,7 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-/// Normalizes `/f/...`, `/dev/null`, and `F:\...` tokens inside a POSIX command string
+/// Normalizes `/mnt/f/...`, `/f/...`, `/dev/null`, and `F:\...` tokens inside a POSIX command string
 /// before passing it to `deno_task_shell::parser::parse`.
 pub fn preprocess_command(cmd: &str) -> String {
     let bytes = cmd.as_bytes();
@@ -526,6 +537,36 @@ pub fn preprocess_command(cmd: &str) -> String {
                 out.push_str("NUL");
                 i += 9;
                 continue;
+            }
+        }
+
+        // Convert WSL mount path `/mnt/d/...` or `/mnt/d` at a token boundary
+        if at_boundary
+            && bytes.len() >= i + 6
+            && bytes[i..].starts_with(b"/mnt/")
+            && bytes[i + 5].is_ascii_alphabetic()
+        {
+            match bytes.get(i + 6).copied() {
+                Some(b'/') => {
+                    let drive = (bytes[i + 5] as char).to_ascii_uppercase();
+                    out.push(drive);
+                    out.push(':');
+                    out.push('/');
+                    i += 7;
+                    continue;
+                }
+                None
+                | Some(
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b')' | b'>' | b'<' | b'"',
+                ) => {
+                    let drive = (bytes[i + 5] as char).to_ascii_uppercase();
+                    out.push(drive);
+                    out.push(':');
+                    out.push('/');
+                    i += 6;
+                    continue;
+                }
+                _ => {}
             }
         }
 
@@ -7422,6 +7463,56 @@ mod tests {
         assert_eq!(
             preprocess_command(r#"echo 'C:\keep\single\quotes'"#),
             r#"echo 'C:\keep\single\quotes'"#
+        );
+    }
+
+    #[test]
+    fn wsl_mnt_paths_normalize_in_paths_and_commands() {
+        assert_eq!(
+            normalize_windows_path("/mnt/d"),
+            PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            normalize_windows_path("/mnt/d/"),
+            PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            normalize_windows_path("/mnt/d/work/repo"),
+            PathBuf::from(r"D:\work\repo")
+        );
+        assert_eq!(
+            normalize_windows_path("/mnt/E/work/app"),
+            PathBuf::from(r"E:\work\app")
+        );
+        // Multi-char mount names under /mnt/ must not be treated as drive letters
+        assert_eq!(
+            normalize_windows_path("/mnt/wsl/docker"),
+            PathBuf::from(r"\mnt\wsl\docker")
+        );
+
+        assert_eq!(
+            preprocess_command("cd /mnt/d && ls /mnt/e/work/app"),
+            "cd D:/ && ls E:/work/app"
+        );
+        assert_eq!(
+            preprocess_command(r#"git -C "/mnt/d/Program Files/repo" status"#),
+            r#"git -C "D:/Program Files/repo" status"#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "/mnt/d""#),
+            r#"ls "D:/""#
+        );
+        assert_eq!(
+            preprocess_command("export DIR=/mnt/d/work"),
+            "export DIR=D:/work"
+        );
+        assert_eq!(
+            preprocess_command("ls /mnt/wsl/foo"),
+            "ls /mnt/wsl/foo"
+        );
+        assert_eq!(
+            preprocess_command("echo '/mnt/d/keep/single/quotes'"),
+            "echo '/mnt/d/keep/single/quotes'"
         );
     }
 
